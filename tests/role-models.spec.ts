@@ -2,18 +2,35 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { AgentModel, agentEvents, modelSelectionProjectionDefinition, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { initializeRoleModel } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
+function createTestSession(id: SessionId): Session {
+  const events: SessionEvent[] = []
+  let header: unknown
+  return {
+    id,
+    requestHeader: () => header,
+    snapshotEvents: () => [...events],
+    append(type: string, data: unknown) {
+      const event = { seq: events.length, time: Date.now(), type, data } as SessionEvent
+      events.push(event)
+      if (type === 'request/header') header = (data as { header?: unknown }).header
+      return event
+    },
+  } as never
+}
 async function fixture() {
-  const ctx = new Context(); contexts.push(ctx); await ctx.plugin(SystemPrompt)
+  const ctx = new Context(); contexts.push(ctx)
+  ctx.reflect.provide('sessionProjections', { register: () => () => {} })
+  await ctx.plugin(SystemPrompt)
   const resolve = vi.fn(async value => value)
   const flush = vi.fn(async () => {})
   ctx.reflect.provide('llm', { resolveCallConfig: resolve })
   ctx.reflect.provide('sessionPersistence', { flush })
-  const session = Session.create(SessionId('role-model'))
+  const session = createTestSession(SessionId('role-model'))
   const definition = modelSelectionProjectionDefinition
   const model = new AgentModel(() => session.snapshotEvents().reduce<ReturnType<typeof definition.init>>(
     (state, event) => definition.apply(state, event), { lastUsed: null, pending: null }),
