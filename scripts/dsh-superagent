@@ -8,6 +8,7 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 
 import argparse
 import fcntl
+import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -78,13 +79,50 @@ def processes(profile):
     return found + [pid] if pid not in found and running(pid, profile) else found
 
 
-def state(url):
+def latest_login_url(profile, url):
+    """Read the newest DSH login URL matching `url`'s origin from the active profile log."""
+    if not ARTIFACTS.is_dir():
+        return None
+    name = re.compile(re.escape(f'dsh-superagent-{profile}-') + r'\d{8}-\d{6}-\d+\.log')
+    logs = sorted((path for path in ARTIFACTS.iterdir() if name.fullmatch(path.name)), key=lambda path: path.stat().st_mtime, reverse=True)
+    origin = url.rstrip('/')
+    pattern = re.compile(re.escape(origin) + r'/\?token=[A-Za-z0-9_-]+')
+    for path in logs[:3]:
+        try:
+            matches = pattern.findall(path.read_text(errors='ignore'))
+        except OSError:
+            continue
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _loopback_opener(cookies=None):
+    handlers = [urllib.request.ProxyHandler({})]
+    if cookies is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(cookies))
+    return urllib.request.build_opener(*handlers)
+
+
+def state(url, profile=None):
     """Fetch health and setup status from the management API, or return None if unreachable."""
     request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
                                      headers={'x-orchestrator-request': '1'})
     try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            value = json.load(response)
+        try:
+            with _loopback_opener().open(request, timeout=2) as response:
+                value = json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code != 401 or not profile:
+                return None
+            login = latest_login_url(profile, url)
+            if not login:
+                return None
+            opener = _loopback_opener(http.cookiejar.CookieJar())
+            with opener.open(login, timeout=2):
+                pass
+            with opener.open(request, timeout=2) as response:
+                value = json.load(response)
         # Keys omitted by another version read as empty so the service is not mistaken for unreachable.
         health, setup = value.get('health') or {}, value.get('setup') or {}
         entries = {name: entry if isinstance(entry, dict) else {} for name, entry in health.items()}
@@ -121,7 +159,7 @@ def outcome(pids, current):
 
 def status(args):
     pids = processes(args.profile)
-    current = state(args.url) if pids else None
+    current = state(args.url, args.profile) if pids else None
     print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
                       'errors': current and current['errors'], 'setup': current and current['setup'],
@@ -167,7 +205,7 @@ def start(args):
             raise RuntimeError('Both dsh and tmux must be on PATH.')
         exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
                                 capture_output=True).returncode == 0
-        if state(args.url) is not None:
+        if state(args.url, args.profile) is not None:
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
         stamp = time.strftime('%Y%m%d-%H%M%S')
         log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
@@ -191,7 +229,7 @@ def start(args):
     (control(args.profile) / 'manually-stopped').unlink(missing_ok=True)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
-        current = state(args.url)
+        current = state(args.url, args.profile)
         if processes(args.profile) and runtime_up(current):
             code = status(args)
             if current['setup']:
