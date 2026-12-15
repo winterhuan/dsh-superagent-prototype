@@ -23,6 +23,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+// Launch only the temporary consumer fixture with Node. Windows cannot execute a shebang directly.
+const consumer = vi.hoisted(() => ({ file: '' }))
+vi.mock(import('node:child_process'), async importOriginal => {
+  const original = await importOriginal()
+  return {
+    ...original,
+    spawn: new Proxy(original.spawn, {
+      apply(spawn, receiver, args) {
+        if (process.platform === 'win32' && consumer.file && args[0] === consumer.file) return spawn(process.execPath, [consumer.file, ...args[1]], args[2])
+        return Reflect.apply(spawn, receiver, args)
+      },
+    }),
+  }
+})
+
 const MEMBER = 'ou_alice'
 function host(overrides: Partial<SourceContextDeps> = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
@@ -1032,10 +1047,18 @@ describe('feishu event consumer', () => {
   let running: Promise<unknown> | undefined
   // The fake CLI is a real process, which starts slower while the whole suite runs.
   const until = { timeout: 10_000 }
-  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-')); controller = new AbortController() })
+  let database: Store | undefined
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-'))
+    controller = new AbortController()
+    running = undefined
+  })
   afterEach(async () => {
     controller.abort()
     await running
+    consumer.file = ''
+    database?.close()
+    database = undefined
     vi.useRealTimers()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -1044,25 +1067,30 @@ describe('feishu event consumer', () => {
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'late'): string {
-    const path = join(dir, 'lark-bot')
-    writeFileSync(path, `#!/bin/sh
-  [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
-  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
-  case ${mode} in
-    never) exec sleep 60 ;;
-    warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;
-    ready) echo '[event] ready' >&2; exec sleep 60 ;;
-    flaky) echo '[event] ready' >&2; [ "$n" -gt 1 ] && exec sleep 60; exit 1 ;;
-    late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-  esac
-  `, { mode: 0o755 })
-    return path
+    consumer.file = join(dir, 'lark-bot.cjs')
+    writeFileSync(consumer.file, `#!/usr/bin/env node
+      const fs = require('node:fs')
+      process.chdir(__dirname)
+      if (process.argv[2] !== 'event') throw new Error('Expected event consumer')
+      const mode = '${mode}'
+      const runs = fs.existsSync('runs') ? Number(fs.readFileSync('runs')) + 1 : 1
+      fs.writeFileSync('pid', String(process.pid))
+      fs.writeFileSync('runs', String(runs))
+      if (mode !== 'never') console.error('[event] ready')
+      if (mode === 'warn') console.error('WARN the connection was reset')
+      if (mode === 'flaky' && runs === 1) process.exitCode = 1
+      else setTimeout(() => {}, 60_000)
+      if (mode === 'late') setTimeout(() => {
+        process.stdout.write(fs.readFileSync('events'), () => fs.writeFileSync('printed', ''))
+      }, 1000)
+    `, { mode: 0o755 })
+    return consumer.file
   }
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
   /** The Feishu Source's context, on a fresh Store whose Feishu Source is on, with `cli` as the bot CLI. */
   function consumerSource(path: string, config: Record<string, unknown> = { chats: [] }) {
-    const store = new Store(join(dir, 'db.sqlite'))
+    const store = database = new Store(join(dir, 'db.sqlite'))
     store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: true, config } } }))
     const board = new HealthBoard()
     const sources = new SourceRegistry(() => store.settings(), board)
@@ -1095,7 +1123,7 @@ describe('feishu event consumer', () => {
     expect(['om_1', 'om_2'].map(id => store.triggers.get(feishuTriggerId(id))?.meta.direct)).toEqual([false, true])
     expect(store.get(KV.feishu.chats)).toEqual({ oc_group: false, oc_dm: true })
     expect(health.feishu).toMatchObject({ state: 'error', detail: expect.stringContaining('JSON') })
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
   it('drops the events it reads once the Source is off', async () => {
     writeFileSync(join(dir, 'events'), event('om_9', 'oc_group', 'group') + '\n')
@@ -1107,7 +1135,7 @@ describe('feishu event consumer', () => {
     await vi.waitFor(() => expect(existsSync(join(dir, 'printed'))).toBe(true), until)
     await new Promise(resolve => setTimeout(resolve, 300))
     expect(store.triggers.get(feishuTriggerId('om_9'))).toBeUndefined()
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
   it('keeps a chat\'s history cursor when its read fails, and recovers known direct chats only while direct messages are on', async () => {
     const hour = new Date(Date.now() - 3_600_000).toISOString()
@@ -1129,7 +1157,8 @@ describe('feishu event consumer', () => {
       stop.abort(); await loops; lark.mockRestore()
       const cursors = Object.fromEntries(['oc_a', 'oc_b', 'oc_dm'].map(chat => [chat, store.get(KV.feishu.history(chat))]))
       const result = { chats, cursors, history: health.history }
-      store.close(); rmSync(join(dir, 'db.sqlite'), { force: true }); rmSync(join(dir, 'db.sqlite-wal'), { force: true })
+      store.close(); database = undefined
+      rmSync(join(dir, 'db.sqlite'), { force: true }); rmSync(join(dir, 'db.sqlite-wal'), { force: true })
       rmSync(join(dir, 'db.sqlite-shm'), { force: true })
       return result
     }
@@ -1145,7 +1174,7 @@ describe('feishu event consumer', () => {
   }, 20_000)
   it('reports an error when the consumer is not ready within 45 seconds', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const { ctx, health, store } = consumerSource(cli('never'))
+    const { ctx, health } = consumerSource(cli('never'))
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(runs()).toBe(1), until)
     const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
@@ -1153,17 +1182,17 @@ describe('feishu event consumer', () => {
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'error',
       detail: expect.stringContaining('did not become ready within 45 seconds') }), until)
     expect(alive(pid)).toBe(false)
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
   it('reports a warning the consumer prints as an error', async () => {
-    const { ctx, health, store } = consumerSource(cli('warn'))
+    const { ctx, health } = consumerSource(cli('warn'))
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'error', detail: 'WARN the connection was reset' }), until)
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
   it('stops the consumer within five seconds once the Source is off', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
-    const { ctx, health, store, turnOff } = consumerSource(cli('ready'))
+    const { ctx, health, turnOff } = consumerSource(cli('ready'))
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'ready', detail: 'Listening for bot events' }), until)
     const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
@@ -1171,17 +1200,17 @@ describe('feishu event consumer', () => {
     await vi.advanceTimersByTimeAsync(5000)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'paused', code: 'sourceOff' }), until)
     expect(alive(pid)).toBe(false)
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
   it('starts the consumer again after it exits, and is ready once the next run listens', async () => {
-    const { ctx, health, store } = consumerSource(cli('flaky'))
+    const { ctx, health } = consumerSource(cli('flaky'))
     running = runFeishu(ctx, controller.signal)
     const exited = { state: 'error', detail: expect.stringContaining('exited (1, ready=true)') }
     await vi.waitFor(() => expect(health.feishu).toMatchObject(exited), until)
     // The first restart waits a second.
     await vi.waitFor(() => expect(runs()).toBe(2), until)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'ready' }), until)
-    controller.abort(); await running; store.close()
+    controller.abort(); await running
   }, 20_000)
 })
 
