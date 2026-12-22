@@ -180,13 +180,13 @@ In Prompts, add a team skill named `media-desk`, which Sessions expose as `dsh-s
 The shared npm command and the script inside the skill directory only read and validate. Use the package-root adapter for registration, production acceptance, scheduling and media association:
 
 ```sh
-node /absolute/media-desk-package/scripts/media-desk-read.mjs read --data-root /absolute/media-home/media-desk --wiki /absolute/wiki --kind works
-node /absolute/media-desk-package/scripts/media-desk.mjs read --mode plugin --url http://127.0.0.1:3085 --home /absolute/media-home --wiki /absolute/wiki --login-log /absolute/live.log
+node /absolute/media-desk-package/scripts/media-desk-read.mjs read --data-root ~/.dsh/media-desk --wiki ~/wiki --kind works
+node /absolute/media-desk-package/scripts/media-desk.mjs read --mode plugin --url http://127.0.0.1:3080 --home ~/.dsh --wiki ~/wiki --login-log ~/.dsh/logs/dsh-web.log
 ```
 
 For a business action, replace `read` with the action and add `--input /absolute/input.json`; the package's `skills/media-desk/references/plugin-adapter.md` describes the inputs. Keep `--mode plugin` and the explicit Media Desk locations so a missing service fails without opening another profile's data. The adapter reads authentication from the live login log; credentials do not belong in prompts or reports.
 
-New production follows `begin` → planning and writing → `commit`. Keep the candidate in the Ticket directory until acceptance: changing the registered Notes file after `begin` invalidates its frozen content version. Check every frozen writing rule before submission. Existing accepted text uses native file edits followed by validation. For requested images, load `image-generation`, inspect its saved result, then associate it through `asset` with a fresh content version. Confirm the accepted article and media receipts before reporting ready; scheduling records a plan and does not publish to a platform.
+New and existing manuscripts both follow `begin` (when starting a production) → planning/writing or direct editing of the registered Notes file → `validate` → `commit` with `source: "file"`: edit the registered Notes file directly, read it again, and submit with the fresh `expectedContent` (`{workId: {revision, sha256}}`), `plan` and `result` instead of keeping a candidate copy in the Ticket directory. Editing the registered Notes file after `begin` is the normal path; submission simply uses the new version read after validation. Check every frozen writing rule before submission. For requested images, load `image-generation`; when generating externally with `image-generation` and associating results through `asset`, pass `"withImages": false` to `begin` so plugin mode does not start duplicate paid generation or cause an `asset` 409 conflict. Inspect the saved result, then associate it through `asset` with a fresh content version. Confirm the accepted article and media receipts before reporting ready; scheduling records a plan and does not publish to a platform.
 
 ### Management API
 

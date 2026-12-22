@@ -180,13 +180,13 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` i
 共用 npm 命令及技能目录中的脚本只提供读取和校验。作品登记、成稿接收、排期和媒体关联使用包根目录下的执行适配：
 
 ```sh
-node /absolute/media-desk-package/scripts/media-desk-read.mjs read --data-root /absolute/media-home/media-desk --wiki /absolute/wiki --kind works
-node /absolute/media-desk-package/scripts/media-desk.mjs read --mode plugin --url http://127.0.0.1:3085 --home /absolute/media-home --wiki /absolute/wiki --login-log /absolute/live.log
+node /absolute/media-desk-package/scripts/media-desk-read.mjs read --data-root ~/.dsh/media-desk --wiki ~/wiki --kind works
+node /absolute/media-desk-package/scripts/media-desk.mjs read --mode plugin --url http://127.0.0.1:3080 --home ~/.dsh --wiki ~/wiki --login-log ~/.dsh/logs/dsh-web.log
 ```
 
 执行业务动作时将 `read` 换成动作名，并添加 `--input /absolute/input.json`；输入格式见包内 `skills/media-desk/references/plugin-adapter.md`。保留 `--mode plugin` 和明确的 Media Desk 路径，使服务缺失时直接失败，不打开其他 profile 的数据。适配器从实时登录日志私下读取认证；凭据不进入提示词或报告。
 
-新成稿按 `begin` → 策划与写作 → `commit` 执行。接收前将候选稿保存在工单目录：`begin` 后修改已登记 Notes 文件会使冻结的内容版本失效。提交前逐条检查冻结的写作规则。已有成稿使用原生文件工具修改后校验。请求图片时加载 `image-generation`，检查保存的结果，再用新读取的内容版本通过 `asset` 关联。报告完成前核对成稿和媒体接收回执；排期只记录计划，不向平台发布。
+新成稿和已有成稿统一按 `begin`（如适用）→ 策划/写作或直接编辑已登记 Notes 文件 → `validate` → `commit`（`source: "file"`）提交：直接修改已登记的 Notes 文件后重新读取，传新的 `expectedContent`（`{workId: {revision, sha256}}`）、`plan` 与 `result`，不把候选稿另存到工单目录；`begin` 后直接编辑已登记 Notes 文件是正常流程，提交时使用校验后的新版本即可。提交前逐条检查冻结的写作规则。请求图片时加载 `image-generation`；若使用外置 `image-generation` 并通过 `asset` 关联图片，调用 `begin` 必须显式传 `"withImages": false`，避免 `plugin` 模式下 Host 自动发起重复付费生图并导致 `asset` 409 冲突。检查保存的结果后，用新读取的内容版本通过 `asset` 关联。报告完成前核对成稿和媒体接收回执；排期只记录计划，不向平台发布。
 
 ### 管理 API
 
